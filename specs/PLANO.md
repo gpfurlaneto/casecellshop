@@ -1,0 +1,167 @@
+# Plano — Visão geral das fases (Parte 1.B)
+
+O projeto foi construído em fases, cada uma com um prompt principal e os ajustes necessários até os testes passarem e o código ser revisado. Ao fim de cada fase, a conversa foi exportada para `prompts/` e foi feito um commit.
+
+Cada fase registra o que foi **planejado** (objetivo e escopo) e o que **aconteceu** (aceito, corrigido e validado).
+
+---
+
+## Fase 0 — Design ✅
+
+**Objetivo:** definir a arquitetura e o escopo mínimo antes de gerar código.
+**Resultado:** `DESIGN.md`
+
+---
+
+## Fase 1 — Projeto base e catálogo ✅
+
+**Objetivo:** estrutura do projeto e `GET /products` com cache.
+
+**Escopo planejado:**
+- Projeto Node + TypeScript, docker compose com Postgres, tabelas e seed de produtos e estoque
+- `GET /products` com cache em memória (TTL, anti-stampede)
+- OpenAPI (Swagger em `/docs`) e o formato único de erro
+- Testes do cache: MISS → HIT, expiração do TTL, 20 chamadas simultâneas → 1 ida ao banco
+
+**Prompt:** `prompts/fase-1-catalogo.md`
+
+**O que aconteceu:**
+- **Decisões tomadas antes de codar** (perguntas e respostas no prompt): projeto em `casecellshop/`; ESM com `tsx`; ESLint + Prettier; `.env` lido por `node --env-file`; migrações e seed em SQL rodadas por scripts npm; só `products` e `stock` nesta fase; SKU no formato `CASE-<MODELO>-<COR>`, com `CHECK` no banco; 8 capas no seed, uma com estoque 0; lista completa ordenada por nome, sem paginação; TTL de 30 s configurável; header `X-Cache`; correlationId já nesta fase; shutdown gracioso; banco de teste separado (`casecellshop_test`).
+- **Mudança em relação ao `DESIGN.md`:** fallback stale. Se o cache venceu e o banco falha, a API serve a última lista com `X-Cache: STALE` e um log de aviso, em vez de responder 500. Mantém coerência com a resposta da Parte 1.A. Sem lista anterior, responde 500.
+- **Aceito como gerado:** cache single-flight com `generation` (uma carga iniciada antes do `invalidate()` não grava dado antigo no cache), handler central de erros, OpenAPI com o componente `ErrorResponse`.
+- **Corrigido durante a fase:**
+  - os headers da resposta saíram malformados no OpenAPI e foram reescritos no formato que o `@fastify/swagger` espera;
+  - a ordenação por `name` colocava "iPhone" depois de "Moto" (collation diferencia maiúsculas), trocada por `lower(name)`;
+  - o globalSetup dos testes lia o banco de dev; a trava que exige o sufixo `_test` barrou a execução antes de apagar o banco errado;
+  - a opção depreciada `requestIdLogLabel` foi trocada por `LogController`;
+  - a chave primária de `products` era o `sku` e passou a ser `id INTEGER GENERATED ALWAYS AS IDENTITY` (gerado por sequence). O `sku` continua `UNIQUE` e com o `CHECK` de formato, e `stock.product_id` passou a referenciar `products(id)`. Na API, `productId` agora é o id numérico, e o `sku` virou um campo adicional: `{ productId, sku, name, priceCents, available }`. A mudança foi feita direto na `001_create_catalog.sql`, porque ainda não havia deploy nem commit.
+- **Validado:** 20 testes (11 unitários do cache e 9 de integração contra o Postgres), incluindo MISS → HIT, expiração do TTL, 20 chamadas simultâneas → 1 ida ao banco, STALE, 500 sem vazar detalhes internos, 404, correlationId e OpenAPI. Também validado manualmente no build: STALE com o container do Postgres parado, volta ao MISS quando ele sobe, `correlationId` nos logs e encerramento limpo no SIGTERM.
+- **Fica para as próximas fases:** métricas de cache (Fase 4) e o teste "invalida após checkout" (Fase 2).
+
+---
+
+## Fase 2 — Checkout ✅
+
+**Objetivo:** `POST /checkout` sem vender além do estoque e sem pedidos duplicados.
+
+**Escopo planejado:**
+- `POST /checkout` retornando 202 com `orderId` e `status: PAGO`
+- Baixa de estoque com `UPDATE ... WHERE available >= qty`
+- Idempotência pela `Idempotency-Key` com hash do body
+- Gravação do pedido e da outbox na mesma transação, e invalidação do cache após o commit
+- Testes de regra de negócio (409, 422, 400, rollback) e de concorrência (50 compras simultâneas → 5 aceitas; 10 requisições com a mesma chave → 1 pedido)
+
+**Prompt:** `prompts/fase-2-checkout.md`
+
+**O que aconteceu:**
+- **Decisões tomadas antes de codar** (perguntas e respostas no prompt): body `{ items: [{ productId, quantity }] }` sem limite máximo de itens ou de quantidade; `productId` repetido → 400; campos desconhecidos ignorados; `Idempotency-Key` com a mesma regra do correlationId (1 a 128 caracteres em `[A-Za-z0-9._:-]`), ausente → 400 `IDEMPOTENCY_KEY_REQUIRED` e inválida → 400 `VALIDATION_ERROR`; `orderId` inteiro identity; resposta `{ orderId, status }` + `Location`; hash SHA-256 da forma canônica do body (itens ordenados por `productId`); o `INSERT ... ON CONFLICT` do pedido vem primeiro na transação, garantindo a chave antes da baixa de estoque; só checkouts aceitos ficam gravados; replay devolve o status atual com `Idempotent-Replayed: true`; chave sem expiração; precedência 400 → chave → 422 produto → 409; produto sem linha em `stock` → 409; preço unitário gravado no item (snapshot); `READ COMMITTED`; tabela `order_items`; status em TEXT com `CHECK`; `outbox` já completa para as Fases 3 e 4 (com `traceparent` nulo); payload da outbox com os itens e o total; cache invalidado só após o COMMIT de um pedido novo; logs `checkout.accepted` / `checkout.replayed` / `checkout.rejected` já nesta fase; banco de teste resetado (TRUNCATE + seed) antes de cada teste.
+- **Decisão tomada durante a implementação, para revisão:** `productId` e `quantity` têm máximo de 2.147.483.647 (o limite do `INTEGER` do Postgres). Não é regra de negócio: sem ele, um número maior chegaria ao banco e viraria 500 em vez de 400.
+- **Aceito como gerado:** repository com resultado discriminado (`created` / `existing` / `product_not_found` / `out_of_stock`), commit só em `created`, e a conexão descartada do pool se o `ROLLBACK` falhar; `preValidation` para o código próprio da chave ausente; `order_items` gravado com `unnest`.
+- **Corrigido durante a fase:** nada; os testes passaram na primeira execução. Para garantir que os testes de concorrência provam algo, as proteções foram quebradas de propósito: com SELECT seguido de UPDATE, 14 dos 50 checkouts foram aceitos (em vez de 5); sem o `ON CONFLICT`, os 10 requests com a mesma chave não devolveram todos 202 com um único pedido. Em ambos os casos, o teste falhou.
+- **Validado:** 59 testes (18 unitários e 41 de integração), sendo 39 novos: 202 com estoque, itens, total e outbox; 409 sem gravar nada; rollback de todos os itens; 409 sem linha em `stock`; 422 com todos os produtos inexistentes; 400 (sem chave, chave inválida, body inválido, `productId` repetido); replay com o mesmo pedido e o status atual; 422 chave reutilizada (com precedência sobre produto inexistente); chave liberada após uma recusa; invalidação do cache após checkout aceito (e não no replay ou na recusa); 50 simultâneos → 5×202, 45×409 e estoque 0; 10 com a mesma chave → 1 pedido; 20 pedidos com os mesmos produtos em ordens diferentes sem deadlock; OpenAPI. Também validado manualmente no build contra o banco de dev, com os logs mostrando `correlationId`, `event` e `orderId`.
+- **Fica para as próximas fases:** `GET /orders/{id}/status` (o `Location` já aponta para ele) e o worker da outbox (Fase 3); métrica `checkout_total` e `traceparent` na outbox (Fase 4); as duas notas do README listadas na Fase 6.
+
+---
+
+## Fase 3 — Worker e status do pedido ✅
+
+**Objetivo:** processar o pedido em segundo plano, enviando-o ao ERP fake, e permitir acompanhá-lo.
+
+**Escopo planejado:**
+- Worker no mesmo processo, lendo a outbox com `FOR UPDATE SKIP LOCKED`
+- ERP fake (latência e falhas simuladas)
+- Retry com `attempts` e `next_attempt_at`; após 3 falhas → `DLQ`
+- `GET /orders/{id}/status`
+- Testes: ERP ok → `FATURADO`; falha → retry; 3 falhas → DLQ; evento duplicado não fatura duas vezes
+
+**Prompt:** `prompts/fase-3-worker.md`
+
+**O que aconteceu:**
+- **Decisões tomadas antes de codar** (perguntas e respostas na conversa): migração nova `003_add_order_billing.sql` (a 002 já estava commitada) com `invoice_id`, `attempts` e `last_error` em `orders`. O pedido guarda o próprio estado, porque a outbox pode ser limpa, e o worker atualiza `orders` e `outbox` na mesma transação.
+  - **ERP fake:** fica em `src/modules/erp/`, injetável nos testes, com `idempotencyKey = orderId`. A nota é determinística (`NF-<orderId>`), então a mesma chave devolve a mesma nota sem precisar de `Map`. Latência e taxa de falha vêm de variáveis de ambiente (`ERP_FAILURE_RATE`, `ERP_MIN_LATENCY_MS`, `ERP_MAX_LATENCY_MS`) para demonstrar cada cenário sem mexer no código: com `0`, tudo chega a `FATURADO`; com `1`, tudo cai na DLQ.
+  - **Timeout:** `ERP_TIMEOUT_MS` (2 s) com `AbortSignal.timeout`. O timeout conta como falha comum, com retry, o que é seguro porque o ERP é idempotente. Ele tem o código próprio `ERP_TIMEOUT`, separado de `ERP_UNAVAILABLE`, e o `last_error` fica no formato `"<CODIGO>: <mensagem>"`. Toda falha gera retry, porque não há recusa de negócio nesta entrega.
+  - **Ciclos:** `setTimeout` encadeado (`WORKER_POLL_INTERVAL_MS`, 1 s), sem sobreposição de ciclos. Um erro no ciclo é logado (`worker.cycle_error`) e o loop continua. Cada evento tem a sua própria transação (`LIMIT 1 FOR UPDATE SKIP LOCKED`), com até `WORKER_BATCH_SIZE` (10) eventos por ciclo, e `runOnce()` devolve quantos processou.
+  - **Retry e DLQ:** 3 tentativas no total; na 3ª falha, o evento vai para `DLQ`. O delay fixo é `WORKER_RETRY_DELAY_MS` (5 s), calculado no SQL. `attempts` conta todas as chamadas ao ERP, inclusive a que deu certo. O `last_error` é mantido depois do sucesso.
+  - **Evento duplicado:** antes de chamar o ERP, o worker lê o status do pedido com `FOR UPDATE`. Se o pedido já estiver `FATURADO`, o evento é fechado sem chamar o ERP. O `UPDATE ... WHERE status = 'PAGO'` continua como proteção extra.
+  - **Execução e shutdown:** o worker é iniciado só no `server.ts`; nos testes, é chamado por `runOnce()`. No shutdown, depois de `app.close()`, ele para de agendar e espera o evento em andamento terminar, antes de `pool.end()`.
+  - **Logs:** `worker.invoiced` (com `invoiceId` e `attempt`), `worker.retry_scheduled` e `worker.dlq` (com `attempt` e `errorCode`), `worker.skipped_already_invoiced` e `worker.cycle_error`, todos com `orderId` e o `correlationId` lido da outbox.
+  - **Rota `GET /orders/{orderId}/status`:** fica no módulo `orders`. O id é validado entre 1 e 2.147.483.647, com 400 fora disso e 404 `ORDER_NOT_FOUND` para pedido inexistente. A resposta não tem campo de status da outbox.
+- **Mudança em relação ao `DESIGN.md`:** a rota de status **não** expõe `lastError`, porque é um detalhe interno da integração com o ERP (continua gravado no banco para os logs e o runbook). O contrato no `DESIGN.md` foi atualizado: `{ orderId, status, attempts, invoiceId, createdAt, updatedAt }`.
+- **Decisões tomadas durante a implementação, para revisão:**
+  - o `PG_INT_MAX` saiu de `checkout/routes.ts` para `shared/db.ts`, para ser usado também na rota de status;
+  - o `invoiceWithTimeout` rejeita com `ERP_TIMEOUT` assim que o prazo vence, mesmo que o cliente do ERP ignore o `signal`, e qualquer erro inesperado do cliente vira `ERP_UNAVAILABLE`;
+  - no shutdown, o ciclo em andamento termina o evento atual e não pega o próximo do lote, para caber no timeout de 10 s.
+- **Corrigido durante a fase:** as proteções foram quebradas de propósito para conferir os testes, como na Fase 2.
+  - Sem a checagem de status antes do ERP, o teste do evento duplicado falha. Ele também falha sem a checagem e sem o `WHERE status = 'PAGO'`.
+  - Sem o `FOR UPDATE`, o teste dos dois workers simultâneos falha.
+  - Trocar `SKIP LOCKED` por um `FOR UPDATE` simples **não** fez nenhum teste falhar: o segundo worker não duplica o evento, só fica esperando o lock. Foi acrescentado o teste "um evento preso no ERP não bloqueia o outro worker", que falha sem o `SKIP LOCKED`.
+- **Validado:** 90 testes (26 unitários e 64 de integração), sendo 31 novos:
+  - **Worker (13):**
+    - ERP ok → `FATURADO` com `NF-<id>`, outbox `PROCESSADO` e log com `correlationId`;
+    - outbox vazia → 0 eventos e limite de `batchSize`;
+    - falha → retry agendado com `attempts` e `ERP_UNAVAILABLE`;
+    - `next_attempt_at` no futuro não é processado;
+    - falha seguida de sucesso;
+    - 3 falhas → `DLQ` e pedido `PAGO`;
+    - timeout → `ERP_TIMEOUT`;
+    - evento duplicado → o ERP é chamado uma vez;
+    - dois workers simultâneos sem duplicar eventos;
+    - `SKIP LOCKED` sem bloqueio;
+    - loop com `start`/`stop`, com o stop esperando o evento em andamento;
+    - erro no ciclo não para o loop.
+  - **Rota de status (10):** 200 antes e depois do faturamento e após uma falha (sem `lastError`), 404, 400 para 5 ids inválidos e OpenAPI.
+  - **ERP fake (8):** mesma chave → mesma nota, taxa 0 e 1, latência, abort, timeout e conversão de erros.
+  - **Validação manual no build contra o banco de dev:**
+    - `ERP_FAILURE_RATE=0` → `FATURADO` com `attempts: 1`;
+    - `ERP_FAILURE_RATE=1` → `retry_scheduled` (1, 2) e `dlq` (3), com o pedido `PAGO` e `attempts: 3`;
+    - latência de 2,5 s → `ERP_TIMEOUT: sem resposta em 2000 ms`;
+    - `correlationId` do checkout repetido nos logs do worker e `worker.stopped` no SIGTERM.
+- **Fica para as próximas fases:** métricas `outbox_pending`, `worker_processed_total` e `erp_call_duration_seconds`, usando o `errorCode` para separar timeout de erro, e o span `worker.process` como filho do `traceparent` (Fase 4). No README (Fase 6): as variáveis `ERP_*` e `WORKER_*` para demonstrar os cenários, o runbook da DLQ (SQL que volta a linha para `PENDENTE`; o que fazer com `attempts` fica para decidir lá) e a limitação da transação aberta durante a chamada ao ERP.
+
+---
+
+## Fase 4 — Observabilidade
+
+**Objetivo:** conseguir acompanhar um pedido da requisição até o ERP.
+
+**Escopo planejado:**
+- Logs pino com `correlationId` e `orderId`, com o correlationId salvo na outbox e repetido nos logs do worker
+- As 6 métricas em `GET /metrics`
+- Spans do OpenTelemetry (exporter de console), com o `traceparent` na outbox ligando request e worker
+
+**Prompt:** `prompts/fase-4-observabilidade.md`
+
+---
+
+## Fase 5 — Revisão crítica
+
+**Objetivo:** procurar falhas de concorrência, idempotência e tratamento de erro antes da entrega.
+
+**Escopo planejado:**
+- Pedir à IA uma revisão do código com foco em condições de corrida, idempotência e falhas
+- Avaliar cada apontamento e decidir o que aceitar
+
+**Prompt:** `prompts/fase-5-revisao.md`
+
+---
+
+## Fase 6 — README
+
+**Objetivo:** documentar como rodar, as decisões e a operação.
+
+**Escopo planejado:**
+- Como rodar, decisões (resumo do `DESIGN.md`), limitações e a nota sobre o pagamento
+- Dashboard, 2 alertas e 1 runbook
+- Nota sobre os ids (decidida na Fase 2): `productId` e `orderId` são inteiros (identity) por se tratar de um app de exemplo, não de um app real; em produção seriam UUIDs (não expõem o volume de pedidos nem permitem adivinhar ids)
+- Nas limitações (decidida na Fase 2): "Só checkouts aceitos ficam associados à Idempotency-Key; um checkout recusado (409/422) não grava nada e pode ser repetido com a mesma chave."
+
+**Prompt:** `prompts/fase-6-readme.md`
+
+---
+
+## Revisão crítica geral
+
+Pontos que exigiram validação humana: (preencher ao final)
+- **Concorrência:**
+- **Idempotência:**
+- **Propagação de contexto (correlationId e traceparent):**
