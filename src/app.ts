@@ -1,0 +1,59 @@
+import Fastify, { LogController, type FastifyInstance, type FastifyServerOptions } from 'fastify';
+import swagger from '@fastify/swagger';
+import swaggerUi from '@fastify/swagger-ui';
+import { registerErrorHandling } from './shared/errors.js';
+import { registerCorrelationId, resolveCorrelationId } from './shared/correlation-id.js';
+import type { CatalogRepository } from './modules/catalog/repository.js';
+import { createCatalogService, type CatalogService } from './modules/catalog/service.js';
+import { catalogRoutes } from './modules/catalog/routes.js';
+
+export interface AppDeps {
+  catalogRepository: CatalogRepository;
+  catalogCacheTtlMs: number;
+  logger?: FastifyServerOptions['logger'];
+  /** Relógio injetável (testes). */
+  now?: () => number;
+}
+
+export interface App {
+  app: FastifyInstance;
+  catalog: CatalogService;
+}
+
+export async function buildApp(deps: AppDeps): Promise<App> {
+  const app = Fastify({
+    logger: deps.logger ?? false,
+    genReqId: resolveCorrelationId,
+    // O correlationId é o request.id e aparece nos logs com esse nome.
+    logController: new LogController({ requestIdLogLabel: 'correlationId' }),
+  });
+
+  registerCorrelationId(app);
+  registerErrorHandling(app);
+
+  await app.register(swagger, {
+    openapi: {
+      info: {
+        title: 'CaseCellShop API',
+        description: 'Catálogo de capas de celular, checkout assíncrono e status de pedidos.',
+        version: '1.0.0',
+      },
+      tags: [{ name: 'catalog', description: 'Catálogo de produtos' }],
+    },
+    // Usa o $id dos schemas (ex.: ErrorResponse) como nome do componente no OpenAPI.
+    refResolver: {
+      buildLocalReference: (json, _baseUri, _fragment, i) => String(json.$id ?? `def-${i}`),
+    },
+  });
+  await app.register(swaggerUi, { routePrefix: '/docs' });
+
+  const catalog = createCatalogService({
+    repository: deps.catalogRepository,
+    cacheTtlMs: deps.catalogCacheTtlMs,
+    logger: app.log,
+    now: deps.now,
+  });
+  await app.register(catalogRoutes, { catalog });
+
+  return { app, catalog };
+}
