@@ -4,6 +4,7 @@ import { AppError, ErrorResponseRef } from '../../shared/errors.js';
 import { ORDER_STATUSES } from './repository.js';
 import type { CheckoutService } from './service.js';
 import { PG_INT_MAX } from '../../shared/db.js';
+import type { Metrics } from '../../shared/metrics.js';
 
 export const IDEMPOTENCY_KEY_HEADER = 'idempotency-key';
 export const IDEMPOTENT_REPLAYED_HEADER = 'idempotent-replayed';
@@ -37,7 +38,10 @@ const CheckoutAccepted = Type.Object({
   ),
 });
 
-export async function checkoutRoutes(app: FastifyInstance, opts: { checkout: CheckoutService }) {
+export async function checkoutRoutes(
+  app: FastifyInstance,
+  opts: { checkout: CheckoutService; metrics: Metrics },
+) {
   app.post<{ Body: CheckoutBody; Headers: Static<typeof CheckoutHeaders> }>(
     '/checkout',
     {
@@ -83,6 +87,12 @@ export async function checkoutRoutes(app: FastifyInstance, opts: { checkout: Che
             'O header Idempotency-Key é obrigatório',
           );
         }
+      },
+      // checkout_total para o que não chega ao service: 400 (schema, chave ausente, productId
+      // repetido) e 5xx. Os resultados de negócio são contados no service.
+      onResponse: async (_request, reply) => {
+        if (reply.statusCode === 400) opts.metrics.checkout.inc({ result: 'invalid' });
+        else if (reply.statusCode >= 500) opts.metrics.checkout.inc({ result: 'error' });
       },
     },
     async (request, reply) => {

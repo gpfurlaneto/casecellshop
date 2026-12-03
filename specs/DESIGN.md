@@ -17,7 +17,7 @@ Decisões tomadas antes da implementação. O objetivo é entregar o mínimo que
 - Node.js 22 + TypeScript
 - Fastify + TypeBox + `@fastify/swagger` (OpenAPI em `/docs`)
 - Postgres 16 com `pg`, SQL puro (sem ORM)
-- pino (logs), prom-client (métricas), OpenTelemetry com exporter de console (traces)
+- pino (logs), prom-client (métricas), OpenTelemetry com exporter de console (traces; spans criados no código, sem instrumentação automática)
 - Vitest, rodando contra o Postgres do docker compose
 - docker compose com **um único serviço** (Postgres). API e worker rodam localmente com `npm run dev`.
 
@@ -110,27 +110,36 @@ O relay só publica na fila e não fala com o ERP. O envio ao ERP é feito pelo 
 
 ### 9. Observabilidade
 
-**Logs (pino, JSON):** todo log tem `timestamp`, `level`, `event` e `correlationId`; e `orderId` / `productId` quando existirem. Sem dados pessoais e sem o body inteiro.
+**Logs (pino, JSON):** todo log tem `timestamp` (ISO 8601), `level` (texto: `info`, `warn`, `error`...) e `event`. Logs de request e do worker têm também `correlationId` e `traceId`; e `orderId` / `productId` quando existirem. Sem dados pessoais e sem o body inteiro.
 - `correlationId`: vem do header `x-correlation-id` ou é gerado (UUID). É devolvido no header da resposta e salvo em `orders` e na `outbox`, para que o worker registre o mesmo valor.
+- Cada request gera **um único** log `http.request` (método, rota, status, duração), no lugar dos logs automáticos do Fastify. O de `/metrics` sai em `debug`, para o scrape não poluir os logs.
+- Logs de sistema (início, parada, erro de ciclo do worker) não pertencem a nenhum request e ficam **sem `correlationId`** (decidido na Fase 4).
 
 **Métricas (prom-client, em `GET /metrics`):**
 
 | Métrica | Tipo | O que mede |
 |---|---|---|
-| `http_request_duration_seconds` | Histogram | Latência por rota e status |
-| `products_cache_total{result=hit\|miss}` | Counter | Acertos e falhas do cache |
-| `checkout_total{result=accepted\|replayed\|out_of_stock\|...}` | Counter | Resultado de cada checkout |
-| `outbox_pending` | Gauge | Eventos aguardando processamento |
-| `worker_processed_total{result=invoiced\|retried\|dlq}` | Counter | O que o worker fez com cada evento |
-| `erp_call_duration_seconds{result=success\|error\|timeout}` | Histogram | Latência e resultado das chamadas ao ERP |
+| `http_request_duration_seconds{method,route,status_code}` | Histogram | Latência por rota (template; `unmatched` no 404) e status. Buckets padrão + 0,3 s (SLO da vitrine). Sem `/metrics` e `/docs` |
+| `products_cache_total{result=hit\|miss\|stale}` | Counter | Acertos, falhas e fallback stale do cache |
+| `checkout_total{result=accepted\|replayed\|out_of_stock\|product_not_found\|idempotency_key_reused\|invalid\|error}` | Counter | Resultado de cada checkout (`invalid` = 400, `error` = 5xx) |
+| `outbox_events{status=PENDENTE\|DLQ}` | Gauge | Eventos aguardando processamento (inclui retries agendados) e eventos na DLQ |
+| `outbox_oldest_pending_age_seconds` | Gauge | Idade do evento `PENDENTE` mais antigo (0 se não houver) |
+| `worker_processed_total{result=invoiced\|retried\|dlq\|skipped}` | Counter | O que o worker fez com cada evento (`skipped` = pedido já faturado, sem chamar o ERP) |
+| `erp_call_duration_seconds{result=success\|error\|timeout}` | Histogram | Latência e resultado das chamadas ao ERP. Buckets até 10 s (o timeout é configurável) |
 
-**Traces (OpenTelemetry, exporter de console):** span HTTP automático e spans manuais `catalog.list`, `catalog.cache`, `catalog.db`, `checkout.create`, `checkout.reserve_stock`, `worker.process` e `erp.invoice`. O checkout salva o `traceparent` na `outbox`, e o span do worker é criado como filho dele, ligando request e worker no mesmo trace.
+API e worker usam o **mesmo registry**, exposto em `GET /metrics` (fora do Swagger), com as métricas padrão do processo (CPU, memória, event loop). Os gauges da outbox são lidos do banco a cada scrape, com uma única consulta; se o banco falhar, mantêm o último valor.
+
+**Traces (OpenTelemetry, exporter de console):** span HTTP e spans manuais `catalog.list`, `catalog.cache`, `catalog.db`, `checkout.create`, `checkout.reserve_stock`, `worker.process` e `erp.invoice`. O checkout salva o `traceparent` do span `checkout.create` na `outbox`, e o span do worker é criado como filho dele, ligando request e worker no mesmo trace. Cada retry gera um novo `worker.process`, irmão dos anteriores; ciclos com a outbox vazia não geram span.
+- **Span HTTP manual (mudança da Fase 4):** criado por hooks do Fastify (`onRequest` abre, `onResponse` fecha), e não por instrumentação automática, que com ESM e `tsx` exigiria um loader no `--import`. O nome usa o template da rota (`GET /orders/:orderId/status`). Se o cliente enviar `traceparent`, o span continua o trace dele; a resposta não devolve o header. `/metrics` e `/docs` não geram span.
+- **Atributos:** `order.id` nos spans do checkout, do worker e do ERP, e o resultado de cada etapa (`cache.result`, `checkout.result`, `stock.result`, `worker.result`, `erp.result`).
+- **Erros:** só 5xx, exceções e falhas do ERP marcam o span como erro. Nas falhas do ERP, o código (`ERP_TIMEOUT` / `ERP_UNAVAILABLE`) vai no atributo `error.code` e na mensagem do status. 409 e 422 não são erro.
+- `TRACING_CONSOLE_EXPORTER=false` desliga a impressão dos spans; o `traceId` continua nos logs e o `traceparent` na outbox.
 
 ### 10. Operação (só no README, sem implementação)
-- **Dashboard:** latência p95 por rota, taxa de cache hit, checkouts por resultado, outbox pendente, eventos na DLQ, erros e latência do ERP.
+- **Dashboard:** latência p95 por rota, taxa de cache hit, checkouts por resultado, outbox pendente (`outbox_events{status="PENDENTE"}`), eventos na DLQ (`outbox_events{status="DLQ"}`), erros e latência do ERP.
 - **Alertas:**
-  - *DLQ com eventos:* qualquer evento em `DLQ` por 5 min (aviso);
-  - *Outbox parada:* `outbox_pending` crescendo, ou evento pendente mais antigo que 5 min (crítico).
+  - *DLQ com eventos:* `outbox_events{status="DLQ"} > 0` por 5 min (aviso);
+  - *Outbox parada:* `outbox_events{status="PENDENTE"}` crescendo, ou `outbox_oldest_pending_age_seconds > 300` (crítico).
 - **Runbook:** para "DLQ com eventos": como identificar o pedido, encontrar o erro nos logs pelo `orderId`/`correlationId`, verificar o ERP e reprocessar (SQL que volta a linha para `PENDENTE`).
 
 ## Contrato HTTP

@@ -1,5 +1,6 @@
-import type { PoolClient } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 import type { OrderStatus } from '../checkout/repository.js';
+import type { OutboxStats } from '../../shared/metrics.js';
 
 export interface OutboxEvent {
   id: number;
@@ -8,9 +9,11 @@ export interface OutboxEvent {
   /** Falhas anteriores deste evento. */
   attempts: number;
   correlationId: string;
+  /** Contexto W3C do checkout (span checkout.create); null em eventos anteriores à Fase 4. */
+  traceparent: string | null;
 }
 
-// Todas as funções recebem o client da transação aberta pelo worker.
+// As funções a seguir recebem o client da transação aberta pelo worker.
 
 /**
  * Trava o próximo evento pendente e vencido. SKIP LOCKED: um evento já travado por outra
@@ -18,7 +21,8 @@ export interface OutboxEvent {
  */
 export async function claimNextEvent(client: PoolClient): Promise<OutboxEvent | undefined> {
   const { rows } = await client.query<OutboxEvent>(
-    `SELECT id, order_id AS "orderId", payload, attempts, correlation_id AS "correlationId"
+    `SELECT id, order_id AS "orderId", payload, attempts, correlation_id AS "correlationId",
+            traceparent
        FROM outbox
       WHERE status = 'PENDENTE' AND next_attempt_at <= now()
       ORDER BY next_attempt_at, id
@@ -97,4 +101,20 @@ export async function markFailed(
       WHERE id = $1`,
     [event.id, lastError, options.dlq, options.retryDelayMs],
   );
+}
+
+/**
+ * Retrato da outbox para os gauges do /metrics (outbox_events e outbox_oldest_pending_age_seconds).
+ * PENDENTE inclui os retries agendados (next_attempt_at no futuro). A idade conta desde a criação.
+ */
+export async function getOutboxStats(pool: Pool): Promise<OutboxStats> {
+  const { rows } = await pool.query<OutboxStats>(
+    `SELECT count(*) FILTER (WHERE status = 'PENDENTE')::int AS "pending",
+            count(*) FILTER (WHERE status = 'DLQ')::int      AS "dlq",
+            COALESCE(EXTRACT(EPOCH FROM now() - min(created_at) FILTER (WHERE status = 'PENDENTE')), 0)::float8
+                                                            AS "oldestPendingAgeSeconds"
+       FROM outbox
+      WHERE status IN ('PENDENTE', 'DLQ')`,
+  );
+  return rows[0]!;
 }

@@ -4,6 +4,8 @@ API de loja de capas de celular (desafio TOTVS, Parte 1.B): catálogo com cache 
 checkout assíncrono (`POST /checkout` → 202) e status do pedido (`GET /orders/{orderId}/status`).
 Um worker, no mesmo processo da API, envia os pedidos ao ERP fake, com retry e DLQ.
 Stack: Node 22 (ESM, `tsx`), TypeScript, Fastify + TypeBox, Postgres 16 com `pg` e SQL puro (sem ORM), Vitest.
+Observabilidade: logs pino (JSON), métricas prom-client em `GET /metrics` e traces OpenTelemetry
+(exporter de console), com o `traceparent` na outbox ligando request e worker no mesmo trace.
 
 ## Leia antes de mudar algo
 - `specs/DESIGN.md`: decisões de arquitetura, contrato HTTP e fora do escopo.
@@ -37,6 +39,9 @@ Antes de concluir: `npm run typecheck && npm run lint && npm test`.
 5. **Idempotency-Key:** `INSERT ... ON CONFLICT (idempotency_key) DO NOTHING` é o primeiro passo da
    transação. Mesma chave e mesmo body → mesmo pedido (`Idempotent-Replayed: true`); body diferente
    → 422 `IDEMPOTENCY_KEY_REUSED`. O hash é SHA-256 dos itens ordenados por `productId`.
+6. **Trace do pedido:** o checkout grava na `outbox` o `traceparent` do span `checkout.create`
+   (na mesma transação), e o worker cria `worker.process` como filho dele. Não gere o traceparent
+   fora desse span nem crie o span do worker sem o contexto da outbox.
 
 ## Testes
 - Precisam do Postgres no ar (`docker compose up -d`). Não há mock de banco.
@@ -45,6 +50,11 @@ Antes de concluir: `npm run typecheck && npm run lint && npm test`.
   terminar em `_test`, senão os testes nem rodam.
 - Arquivos rodam em sequência (`fileParallelism: false`); integração usa `resetDb()` (TRUNCATE + seed).
 - Worker nos testes: `createTestWorker()` + `runOnce()` e ERP controlado por `scriptedErp()` (`tests/helpers.ts`).
+- Observabilidade nos testes: `tests/tracing.ts` (setupFile) registra o provider com um
+  `InMemorySpanExporter`: use `spanExporter.reset()`, `onlySpan()` e `finishedSpans()`, e
+  `flushHooks()` depois do `inject` (o span HTTP termina no `onResponse`). Métricas:
+  `createTestMetrics(pool)`, `metricValue()` e `histogramCount()`. Logs: `capturingLoggerOptions()`
+  com `buildTestApp(pool, { logger })`.
 
 ## Não óbvio
 - Pedido nasce `PAGO` (pagamento fora do escopo). Status possíveis: `PAGO → FATURADO`.
@@ -56,3 +66,14 @@ Antes de concluir: `npm run typecheck && npm run lint && npm test`.
 - Erros sempre no formato `{ error: { code, message, details }, correlationId }` (lance `AppError`).
 - Imports com extensão `.js` (ESM). Ids são `INTEGER` identity; valide até `PG_INT_MAX`.
 - `ERP_FAILURE_RATE` e `ERP_*_LATENCY_MS` só controlam o ERP fake (cenários de demo).
+- Todo log tem `event` (`timestamp` ISO e `level` em texto vêm de `shared/logger.ts`). O
+  `request.log` já leva `correlationId` e `traceId`. Logs de sistema (início, parada, erro de ciclo)
+  ficam sem `correlationId`. Os logs automáticos do Fastify estão desligados: cada request gera um
+  único `http.request`.
+- Span HTTP é manual (`shared/http-observability.ts`): o contexto é reativado no `preHandler`
+  porque o body é lido fora do contexto do `onRequest`. Sem isso, os spans do handler saem do trace.
+  Spans novos usam o `tracer` de `shared/tracing.ts`.
+- Métricas: um único registry (`createMetrics()` no `server.ts`), injetado na API e no worker.
+  Nunca use o registry global do prom-client. Labels de rota usam o template (`/orders/:orderId/status`),
+  nunca a URL com ids.
+- `TRACING_CONSOLE_EXPORTER=false` silencia os spans no console (o traceId continua nos logs).

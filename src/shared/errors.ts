@@ -51,7 +51,7 @@ export function registerErrorHandling(app: FastifyInstance): void {
 
   app.setErrorHandler((err: FastifyError | AppError, request, reply) => {
     if (err instanceof AppError) {
-      if (err.statusCode >= 500) request.log.error({ err }, 'request failed');
+      if (err.statusCode >= 500) request.log.error({ err, event: 'http.error' }, 'request failed');
       return sendError(reply, request, err.statusCode, err.code, err.message, err.details);
     }
 
@@ -64,7 +64,7 @@ export function registerErrorHandling(app: FastifyInstance): void {
       return sendError(reply, request, err.statusCode, 'BAD_REQUEST', err.message);
     }
 
-    request.log.error({ err }, 'unhandled error');
+    request.log.error({ err, event: 'http.error' }, 'unhandled error');
     return sendError(reply, request, 500, 'INTERNAL_ERROR', 'Erro interno inesperado');
   });
 

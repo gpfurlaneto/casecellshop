@@ -120,7 +120,7 @@ Cada fase registra o que foi **planejado** (objetivo e escopo) e o que **acontec
 
 ---
 
-## Fase 4 — Observabilidade
+## Fase 4 — Observabilidade ✅
 
 **Objetivo:** conseguir acompanhar um pedido da requisição até o ERP.
 
@@ -131,6 +131,53 @@ Cada fase registra o que foi **planejado** (objetivo e escopo) e o que **acontec
 
 **Prompt:** `prompts/fase-4-observabilidade.md`
 
+**O que aconteceu:**
+- **Decisões tomadas antes de codar** (perguntas e respostas na conversa):
+  - **Traces:** OTel montado à mão (`@opentelemetry/api` + `sdk-trace-node`), inicializado no `server.ts`; `ConsoleSpanExporter` com `SimpleSpanProcessor`, ligado por `TRACING_CONSOLE_EXPORTER` (padrão `true`); `service.name` fixo em `casecellshop`. O `traceparent` de entrada é aceito, e a resposta não o devolve. Spans manuais: `catalog.list` → `catalog.cache` (`cache.result`) → `catalog.db` (só no MISS); `checkout.create` → `checkout.reserve_stock`; `worker.process` → `erp.invoice`. O `order.id` e o resultado de cada etapa vão nos spans do checkout, do worker e do ERP. Só 5xx, exceções e falhas do ERP marcam erro, e nas falhas do ERP o código (`ERP_TIMEOUT` / `ERP_UNAVAILABLE`) vai no `error.code` e na mensagem. A outbox guarda o contexto do `checkout.create`; o `worker.process` é filho dele (cada retry é um span irmão), e ciclos com a outbox vazia não geram span. Os logs de request e do worker levam o `traceId`.
+  - **Métricas:** um único `Registry` (`shared/metrics.ts`), criado no `server.ts` e compartilhado pela API e pelo worker, com as métricas padrão do processo. Labels e buckets:
+    - `http_request_duration_seconds`: template da rota e `unmatched`, sem `/metrics` e `/docs`, buckets padrão + 0,3 s;
+    - `checkout_total`: `accepted`, `replayed`, `out_of_stock`, `product_not_found`, `idempotency_key_reused`, `invalid` (400) e `error` (5xx);
+    - `erp_call_duration_seconds`: `[0.05 … 3, 5, 10]`.
+
+    `/metrics` fica fora do Swagger, sem autenticação, com o log em `debug`.
+  - **Logs:** `timestamp` em ISO 8601 e `level` em texto. Os logs automáticos do Fastify são desligados, e cada request gera um único `http.request` no `onResponse`. Os logs de sistema ficam sem `correlationId`.
+- **Mudanças em relação ao `DESIGN.md`** (registradas na seção 9 e nos alertas da seção 10):
+  - **span HTTP manual**, criado por hooks do Fastify (`onRequest`/`onResponse`), em vez de instrumentação automática, que com ESM e `tsx` exigiria um loader no `--import`;
+  - `products_cache_total` ganhou `result=stale`;
+  - `outbox_pending` foi **substituída** por `outbox_events{status=PENDENTE|DLQ}`, para o alerta "DLQ com eventos" medir quantos eventos continuam na DLQ;
+  - nova `outbox_oldest_pending_age_seconds`, para o alerta "Outbox parada" (pendente há mais de 5 min);
+  - `worker_processed_total` ganhou `result=skipped` (pedido já faturado, sem chamar o ERP).
+- **Decisões tomadas durante a implementação, para revisão:**
+  - versões do OTel: a linha 2.12 do SDK (`sdk-trace-node`, `resources`) com `@opentelemetry/api` 1.9, porque o SDK 2.12 ainda não aceita o `api` 1.10 (que é exigido pelo `core`/`resources` 3.x);
+  - o contexto do span HTTP é ativado no `onRequest` **e de novo no `preHandler`**, porque o body é lido do socket fora do contexto do `onRequest`. Sem isso, com HTTP real, os spans manuais do checkout ficariam fora do trace do request;
+  - o `request.log` é trocado por um filho com o `traceId` no `onRequest`, então todo log do request (inclusive `checkout.*`) leva o `traceId`;
+  - `/metrics` e `/docs` também não geram span HTTP (mesma exclusão do histograma), para o scrape não encher o console;
+  - os dois gauges da outbox compartilham **uma** consulta por scrape (`Promise` em andamento reaproveitada); se o banco falhar, mantêm o último valor e logam `metrics.outbox_stats_error`;
+  - os logs de erro do handler central ganharam `event: 'http.error'`;
+  - o provider é encerrado (`tracing.shutdown()`) no shutdown, depois do `pool.end()`;
+  - nos testes, um setupFile (`tests/tracing.ts`) registra o provider com um `InMemorySpanExporter`, como o `server.ts` faz, para o checkout gravar um `traceparent` real.
+- **Corrigido durante a fase:** o teste do checkout que esperava `traceparent: null` na outbox passou a exigir o formato W3C. As proteções foram quebradas de propósito para conferir os testes:
+  - gravando `traceparent: null` na outbox, 5 testes falham (outbox do checkout, traceparent = `checkout.create`, worker filho do checkout, retries no mesmo trace e `traceId` nos logs do worker);
+  - sem ativar o contexto do span HTTP (`onRequest`/`preHandler`), 3 testes falham (hierarquia do catálogo, do checkout e o `traceId` do worker).
+- **Validado:** 121 testes (29 unitários e 92 de integração), sendo 31 novos:
+  - **Métricas (12):** `/metrics` com todas as métricas, inclusive as do worker no mesmo registry; métricas padrão do processo; fora do Swagger; histograma HTTP com o template, `unmatched`, sem `/metrics`/`/docs` e com o bucket 0,3; cache `miss`/`hit`/`stale`; todos os resultados do checkout, inclusive `invalid` e `error`; gauges da outbox (PENDENTE com retry agendado, DLQ e idade); worker `invoiced`/`skipped`/`retried`/`dlq` e ERP `success`/`error`/`timeout`; uma consulta por scrape; último valor mantido com o banco fora; gauges ausentes sem fonte.
+  - **Traces (14):** span HTTP SERVER com atributos e 404 sem erro; `traceparent` de entrada continuado e não devolvido; trace novo sem header; rota inexistente; `/metrics` e `/docs` sem span; 500 com erro e exceção; hierarquia do catálogo no MISS e no HIT; `checkout.create`/`reserve_stock` com `order.id` e o `traceparent` da outbox = `checkout.create`; `out_of_stock` sem erro; replay; `worker.process` filho do `checkout.create` e `erp.invoice` filho dele; 3 retries no mesmo trace com `ERP_UNAVAILABLE`; timeout com `ERP_TIMEOUT`; evento sem `traceparent` e outbox vazia; `skipped`.
+  - **Logs (5):** `timestamp` ISO, `level` em texto e `event` em todo log; um único `http.request` com `correlationId` e `traceId`; `unmatched` e `/metrics` em `debug`; `traceId` no `checkout.accepted`; `correlationId` e `traceId` do checkout nos logs do worker.
+  - **Validação manual no build** (API real na porta 3100, banco `casecellshop_test`, `ERP_FAILURE_RATE=1` e retry de 300 ms):
+    - um `POST /checkout` com `traceparent` do cliente gerou o mesmo `traceId` em `POST /checkout` → `checkout.create` → `checkout.reserve_stock` e nos 3 `worker.process` (filhos do `checkout.create`) e `erp.invoice`, com `ERP_UNAVAILABLE`;
+    - os logs `worker.retry_scheduled` (1, 2) e `worker.dlq` (3) saíram com o `correlationId` e o `traceId` do request;
+    - `/metrics` mostrou `checkout_total{result="accepted"} 1`, `worker_processed_total` `retried 2` / `dlq 1`, `erp_call_duration_seconds_count{result="error"} 3` e `outbox_events{status="DLQ"} 1`;
+    - o SIGTERM terminou com `server.shutdown` → `worker.stopped`.
+- **Cenários manuais (`http-requests-test/`) atualizados com a conferência de logs e métricas:**
+  - cada request manda um `X-Correlation-Id` legível (com `@run` para repetir sem misturar) e traz os logs esperados;
+  - cada cenário traz um `curl ... | grep` com as suas métricas, para rodar antes e depois, e o log que corresponde a cada métrica;
+  - os logs vão para `/tmp/casecellshop.log`, com os spans desligados (`TRACING_CONSOLE_EXPORTER=false`), e são filtrados com `jq`;
+  - cenários novos: 09 checkout recusado (409, 422, 400), 10 erros 404, 11 banco fora (STALE, `http.error`, `worker.cycle_error`, `metrics.outbox_stats_error`) e 12 `traceparent` do cliente com os spans na tela;
+  - o `README.md` da pasta traz os quadros "evento de log → cenário" e "métrica → log → cenário", e os eventos sem cenário.
+- **Fica para as próximas fases:**
+  - **Revisão (Fase 5):** os logs que o próprio Fastify emite no `listen` ("Server listening at ...") não têm `event`.
+  - **README (Fase 6):** dashboard e alertas com `outbox_events{status}` e `outbox_oldest_pending_age_seconds`; `TRACING_CONSOLE_EXPORTER`; e como seguir um pedido pelo `traceId` / `correlationId` (logs → trace → `/metrics`).
+
 ---
 
 ## Fase 5 — Revisão crítica
@@ -140,6 +187,9 @@ Cada fase registra o que foi **planejado** (objetivo e escopo) e o que **acontec
 **Escopo planejado:**
 - Pedir à IA uma revisão do código com foco em condições de corrida, idempotência e falhas
 - Avaliar cada apontamento e decidir o que aceitar
+
+**Melhorias a avaliar (registradas na Fase 4):**
+- **Backoff do worker após erro de ciclo:** com o banco fora, o worker grava um `worker.cycle_error` por segundo (cenário `http-requests-test/11-banco-fora.http`). Em produção, ele deveria espaçar as tentativas após erros (1 s, 2 s, 4 s... até um limite) e voltar ao intervalo normal quando o banco responder.
 
 **Prompt:** `prompts/fase-5-revisao.md`
 

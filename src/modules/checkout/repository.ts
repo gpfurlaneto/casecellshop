@@ -1,4 +1,5 @@
 import type { Pool, PoolClient } from 'pg';
+import { recordSpanException, tracer } from '../../shared/tracing.js';
 import type { CheckoutItem } from './hash.js';
 
 export const ORDER_STATUSES = ['PAGO', 'FATURADO'] as const;
@@ -10,6 +11,8 @@ export interface CreateOrderInput {
   /** Itens em ordem crescente de productId (evita deadlock entre pedidos com os mesmos produtos). */
   items: CheckoutItem[];
   correlationId: string;
+  /** Contexto W3C do span checkout.create, gravado na outbox para o worker continuar o trace. */
+  traceparent: string | null;
 }
 
 export type CreateOrderResult =
@@ -91,15 +94,8 @@ async function createOrderTx(
 
   // 3. Baixa atômica, item a item, em ordem crescente de productId. Produto sem linha em stock
   //    também não é atualizado e cai em out_of_stock.
-  for (const item of input.items) {
-    const { rowCount } = await client.query(
-      `UPDATE stock
-          SET available = available - $2, updated_at = now()
-        WHERE product_id = $1 AND available >= $2`,
-      [item.productId, item.quantity],
-    );
-    if (rowCount === 0) return { kind: 'out_of_stock', productId: item.productId };
-  }
+  const outOfStock = await reserveStock(client, orderId, input.items);
+  if (outOfStock !== undefined) return { kind: 'out_of_stock', productId: outOfStock };
 
   // 4. Itens (com o preço do momento), total e outbox.
   const lines = input.items.map((item) => {
@@ -125,10 +121,50 @@ async function createOrderTx(
   );
   await client.query(`UPDATE orders SET total_cents = $2 WHERE id = $1`, [orderId, totalCents]);
   await client.query(
-    `INSERT INTO outbox (order_id, event_type, payload, correlation_id)
-     VALUES ($1, 'ORDER_PAID', $2, $3)`,
-    [orderId, JSON.stringify({ orderId, items: lines, totalCents }), input.correlationId],
+    `INSERT INTO outbox (order_id, event_type, payload, correlation_id, traceparent)
+     VALUES ($1, 'ORDER_PAID', $2, $3, $4)`,
+    [
+      orderId,
+      JSON.stringify({ orderId, items: lines, totalCents }),
+      input.correlationId,
+      input.traceparent,
+    ],
   );
 
   return { kind: 'created', orderId, status: 'PAGO' };
+}
+
+/**
+ * Span checkout.reserve_stock em volta do atomic update. Devolve o productId sem estoque, ou
+ * undefined se todos os itens foram baixados.
+ */
+function reserveStock(
+  client: PoolClient,
+  orderId: number,
+  items: readonly CheckoutItem[],
+): Promise<number | undefined> {
+  return tracer.startActiveSpan('checkout.reserve_stock', async (span) => {
+    span.setAttributes({ 'order.id': orderId, 'checkout.items': items.length });
+    try {
+      for (const item of items) {
+        const { rowCount } = await client.query(
+          `UPDATE stock
+              SET available = available - $2, updated_at = now()
+            WHERE product_id = $1 AND available >= $2`,
+          [item.productId, item.quantity],
+        );
+        if (rowCount === 0) {
+          span.setAttributes({ 'stock.result': 'out_of_stock', 'product.id': item.productId });
+          return item.productId;
+        }
+      }
+      span.setAttribute('stock.result', 'reserved');
+      return undefined;
+    } catch (err) {
+      recordSpanException(span, err);
+      throw err;
+    } finally {
+      span.end();
+    }
+  });
 }

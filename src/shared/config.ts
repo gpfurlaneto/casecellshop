@@ -4,6 +4,8 @@ export interface Config {
   logLevel: string;
   databaseUrl: string;
   catalogCacheTtlMs: number;
+  /** Imprime os spans do OpenTelemetry no console. */
+  tracingConsoleExporter: boolean;
   worker: {
     pollIntervalMs: number;
     batchSize: number;
@@ -27,6 +29,14 @@ function intFromEnv(name: string, fallback: number, min = 0): number {
     throw new Error(`Variável de ambiente ${name} inválida: "${raw}" (esperado inteiro >= ${min})`);
   }
   return value;
+}
+
+function boolFromEnv(name: string, fallback: boolean): boolean {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return fallback;
+  if (raw === 'true') return true;
+  if (raw === 'false') return false;
+  throw new Error(`Variável de ambiente ${name} inválida: "${raw}" (esperado true ou false)`);
 }
 
 /** Número entre 0 e 1 (ex.: taxa de falha). */
@@ -61,6 +71,7 @@ export function loadConfig(): Config {
     logLevel: process.env.LOG_LEVEL || 'info',
     databaseUrl: process.env.DATABASE_URL || DEFAULT_DATABASE_URL,
     catalogCacheTtlMs: intFromEnv('CATALOG_CACHE_TTL_MS', 30_000),
+    tracingConsoleExporter: boolFromEnv('TRACING_CONSOLE_EXPORTER', true),
     worker: {
       pollIntervalMs: intFromEnv('WORKER_POLL_INTERVAL_MS', 1_000, 1),
       batchSize: intFromEnv('WORKER_BATCH_SIZE', 10, 1),

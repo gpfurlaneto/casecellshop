@@ -11,12 +11,16 @@ import { createCheckoutService, type CheckoutService } from './modules/checkout/
 import { checkoutRoutes } from './modules/checkout/routes.js';
 import type { OrdersRepository } from './modules/orders/repository.js';
 import { ordersRoutes } from './modules/orders/routes.js';
+import type { Metrics } from './shared/metrics.js';
+import { METRICS_ROUTE, registerHttpObservability } from './shared/http-observability.js';
 
 export interface AppDeps {
   catalogRepository: CatalogRepository;
   catalogCacheTtlMs: number;
   checkoutRepository: CheckoutRepository;
   ordersRepository: OrdersRepository;
+  /** Registry único de métricas, compartilhado com o worker (server.ts). */
+  metrics: Metrics;
   logger?: FastifyServerOptions['logger'];
   /** Relógio injetável (testes). */
   now?: () => number;
@@ -26,18 +30,24 @@ export interface App {
   app: FastifyInstance;
   catalog: CatalogService;
   checkout: CheckoutService;
+  metrics: Metrics;
 }
 
 export async function buildApp(deps: AppDeps): Promise<App> {
   const app = Fastify({
     logger: deps.logger ?? false,
     genReqId: resolveCorrelationId,
-    // O correlationId é o request.id e aparece nos logs com esse nome.
-    logController: new LogController({ requestIdLogLabel: 'correlationId' }),
+    // O correlationId é o request.id e aparece nos logs com esse nome. Os logs automáticos do
+    // Fastify (sem `event`) são desligados: cada request gera um único log http.request.
+    logController: new LogController({
+      requestIdLogLabel: 'correlationId',
+      disableRequestLogging: true,
+    }),
   });
 
   registerCorrelationId(app);
   registerErrorHandling(app);
+  registerHttpObservability(app, deps.metrics);
 
   await app.register(swagger, {
     openapi: {
@@ -63,6 +73,7 @@ export async function buildApp(deps: AppDeps): Promise<App> {
     repository: deps.catalogRepository,
     cacheTtlMs: deps.catalogCacheTtlMs,
     logger: app.log,
+    metrics: deps.metrics,
     now: deps.now,
   });
   await app.register(catalogRoutes, { catalog });
@@ -71,9 +82,16 @@ export async function buildApp(deps: AppDeps): Promise<App> {
     repository: deps.checkoutRepository,
     // Após o COMMIT de um pedido novo: o estoque mudou, o catálogo em cache ficou velho.
     onOrderCreated: () => catalog.invalidate(),
+    metrics: deps.metrics,
   });
-  await app.register(checkoutRoutes, { checkout });
+  await app.register(checkoutRoutes, { checkout, metrics: deps.metrics });
   await app.register(ordersRoutes, { orders: deps.ordersRepository });
 
-  return { app, catalog, checkout };
+  // Formato texto do Prometheus. Fora do Swagger: é rota de operação, não da loja.
+  app.get(METRICS_ROUTE, { schema: { hide: true } }, async (_request, reply) => {
+    reply.header('content-type', deps.metrics.registry.contentType);
+    return deps.metrics.registry.metrics();
+  });
+
+  return { app, catalog, checkout, metrics: deps.metrics };
 }

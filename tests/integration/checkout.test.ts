@@ -133,7 +133,8 @@ describe('POST /checkout — pedido aceito', () => {
       status: 'PENDENTE',
       attempts: 0,
       correlation_id: 'corr-ok',
-      traceparent: null,
+      // Contexto W3C do span checkout.create (Fase 4): o worker continua o mesmo trace.
+      traceparent: expect.stringMatching(/^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/),
     });
     // itens do payload em ordem crescente de productId
     const payloadIds = outbox[0].payload.items.map((i: { productId: number }) => i.productId);
