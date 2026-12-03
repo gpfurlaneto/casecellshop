@@ -1,6 +1,8 @@
 import type pg from 'pg';
 import { buildApp, type App } from '../src/app.js';
+import { runSeed } from '../src/db/migrate.js';
 import { createPool } from '../src/shared/db.js';
+import { createPgCheckoutRepository } from '../src/modules/checkout/repository.js';
 import {
   createPgCatalogRepository,
   type CatalogRepository,
@@ -30,8 +32,15 @@ export async function buildTestApp(
   const built = await buildApp({
     catalogRepository: overrides.repository ?? createPgCatalogRepository(pool),
     catalogCacheTtlMs: overrides.ttlMs ?? 30_000,
+    checkoutRepository: createPgCheckoutRepository(pool),
     now: overrides.now,
   });
   await built.app.ready();
   return built;
+}
+
+/** Apaga pedidos, itens e outbox e reaplica o seed (estoque volta aos valores originais). */
+export async function resetDb(pool: pg.Pool): Promise<void> {
+  await pool.query('TRUNCATE outbox, order_items, orders RESTART IDENTITY');
+  await runSeed(pool);
 }

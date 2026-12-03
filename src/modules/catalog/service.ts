@@ -4,7 +4,7 @@ import type { CatalogRepository, Product } from './repository.js';
 
 export interface CatalogService {
   listProducts(): Promise<CacheResult<Product[]>>;
-  /** Chamado após o COMMIT de um checkout aceito (Fase 2). */
+  /** Chamado após o COMMIT de um checkout aceito. */
   invalidate(): void;
 }
 

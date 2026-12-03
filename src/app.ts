@@ -6,10 +6,14 @@ import { registerCorrelationId, resolveCorrelationId } from './shared/correlatio
 import type { CatalogRepository } from './modules/catalog/repository.js';
 import { createCatalogService, type CatalogService } from './modules/catalog/service.js';
 import { catalogRoutes } from './modules/catalog/routes.js';
+import type { CheckoutRepository } from './modules/checkout/repository.js';
+import { createCheckoutService, type CheckoutService } from './modules/checkout/service.js';
+import { checkoutRoutes } from './modules/checkout/routes.js';
 
 export interface AppDeps {
   catalogRepository: CatalogRepository;
   catalogCacheTtlMs: number;
+  checkoutRepository: CheckoutRepository;
   logger?: FastifyServerOptions['logger'];
   /** Relógio injetável (testes). */
   now?: () => number;
@@ -18,6 +22,7 @@ export interface AppDeps {
 export interface App {
   app: FastifyInstance;
   catalog: CatalogService;
+  checkout: CheckoutService;
 }
 
 export async function buildApp(deps: AppDeps): Promise<App> {
@@ -38,7 +43,10 @@ export async function buildApp(deps: AppDeps): Promise<App> {
         description: 'Catálogo de capas de celular, checkout assíncrono e status de pedidos.',
         version: '1.0.0',
       },
-      tags: [{ name: 'catalog', description: 'Catálogo de produtos' }],
+      tags: [
+        { name: 'catalog', description: 'Catálogo de produtos' },
+        { name: 'checkout', description: 'Criação de pedidos' },
+      ],
     },
     // Usa o $id dos schemas (ex.: ErrorResponse) como nome do componente no OpenAPI.
     refResolver: {
@@ -55,5 +63,12 @@ export async function buildApp(deps: AppDeps): Promise<App> {
   });
   await app.register(catalogRoutes, { catalog });
 
-  return { app, catalog };
+  const checkout = createCheckoutService({
+    repository: deps.checkoutRepository,
+    // Após o COMMIT de um pedido novo: o estoque mudou, o catálogo em cache ficou velho.
+    onOrderCreated: () => catalog.invalidate(),
+  });
+  await app.register(checkoutRoutes, { checkout });
+
+  return { app, catalog, checkout };
 }

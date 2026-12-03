@@ -2,6 +2,7 @@ import { buildApp } from './app.js';
 import { loadConfig } from './shared/config.js';
 import { createPool } from './shared/db.js';
 import { createPgCatalogRepository } from './modules/catalog/repository.js';
+import { createPgCheckoutRepository } from './modules/checkout/repository.js';
 
 const SHUTDOWN_TIMEOUT_MS = 10_000;
 
@@ -11,6 +12,7 @@ const pool = createPool(config.databaseUrl);
 const { app } = await buildApp({
   catalogRepository: createPgCatalogRepository(pool),
   catalogCacheTtlMs: config.catalogCacheTtlMs,
+  checkoutRepository: createPgCheckoutRepository(pool),
   logger: { level: config.logLevel },
 });
 
