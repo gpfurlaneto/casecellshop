@@ -9,11 +9,14 @@ import { catalogRoutes } from './modules/catalog/routes.js';
 import type { CheckoutRepository } from './modules/checkout/repository.js';
 import { createCheckoutService, type CheckoutService } from './modules/checkout/service.js';
 import { checkoutRoutes } from './modules/checkout/routes.js';
+import type { OrdersRepository } from './modules/orders/repository.js';
+import { ordersRoutes } from './modules/orders/routes.js';
 
 export interface AppDeps {
   catalogRepository: CatalogRepository;
   catalogCacheTtlMs: number;
   checkoutRepository: CheckoutRepository;
+  ordersRepository: OrdersRepository;
   logger?: FastifyServerOptions['logger'];
   /** Relógio injetável (testes). */
   now?: () => number;
@@ -46,6 +49,7 @@ export async function buildApp(deps: AppDeps): Promise<App> {
       tags: [
         { name: 'catalog', description: 'Catálogo de produtos' },
         { name: 'checkout', description: 'Criação de pedidos' },
+        { name: 'orders', description: 'Acompanhamento de pedidos' },
       ],
     },
     // Usa o $id dos schemas (ex.: ErrorResponse) como nome do componente no OpenAPI.
@@ -69,6 +73,7 @@ export async function buildApp(deps: AppDeps): Promise<App> {
     onOrderCreated: () => catalog.invalidate(),
   });
   await app.register(checkoutRoutes, { checkout });
+  await app.register(ordersRoutes, { orders: deps.ordersRepository });
 
   return { app, catalog, checkout };
 }

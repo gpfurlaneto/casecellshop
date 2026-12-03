@@ -3,12 +3,10 @@ import type { FastifyInstance } from 'fastify';
 import { AppError, ErrorResponseRef } from '../../shared/errors.js';
 import { ORDER_STATUSES } from './repository.js';
 import type { CheckoutService } from './service.js';
+import { PG_INT_MAX } from '../../shared/db.js';
 
 export const IDEMPOTENCY_KEY_HEADER = 'idempotency-key';
 export const IDEMPOTENT_REPLAYED_HEADER = 'idempotent-replayed';
-
-/** Maior valor de uma coluna INTEGER do Postgres: acima disso o banco recusaria o valor. */
-const PG_INT_MAX = 2_147_483_647;
 
 const CheckoutHeaders = Type.Object({
   [IDEMPOTENCY_KEY_HEADER]: Type.String({
