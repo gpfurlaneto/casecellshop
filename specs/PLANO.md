@@ -168,19 +168,19 @@ Cada fase registra o que foi **planejado** (objetivo e escopo) e o que **acontec
     - os logs `worker.retry_scheduled` (1, 2) e `worker.dlq` (3) saíram com o `correlationId` e o `traceId` do request;
     - `/metrics` mostrou `checkout_total{result="accepted"} 1`, `worker_processed_total` `retried 2` / `dlq 1`, `erp_call_duration_seconds_count{result="error"} 3` e `outbox_events{status="DLQ"} 1`;
     - o SIGTERM terminou com `server.shutdown` → `worker.stopped`.
-- **Cenários manuais (`http-requests-test/`) atualizados com a conferência de logs e métricas:**
-  - cada request manda um `X-Correlation-Id` legível (com `@run` para repetir sem misturar) e traz os logs esperados;
-  - cada cenário traz um `curl ... | grep` com as suas métricas, para rodar antes e depois, e o log que corresponde a cada métrica;
-  - os logs vão para `/tmp/casecellshop.log`, com os spans desligados (`TRACING_CONSOLE_EXPORTER=false`), e são filtrados com `jq`;
-  - cenários novos: 09 checkout recusado (409, 422, 400), 10 erros 404, 11 banco fora (STALE, `http.error`, `worker.cycle_error`, `metrics.outbox_stats_error`) e 12 `traceparent` do cliente com os spans na tela;
-  - o `README.md` da pasta traz os quadros "evento de log → cenário" e "métrica → log → cenário", e os eventos sem cenário.
+- **Cenários de ponta a ponta (`http-requests-test/`):** scripts Node (`node cenarios.mjs <nº|todos>`, sem dependências) que sobem a API real com o worker, enviam as requests, esperam o worker e conferem respostas, banco, logs e métricas, com ✅/❌ em cada verificação:
+  - ambiente isolado: API na porta 3100 e um Postgres próprio (container `casecellshop-cenarios-db`, porta 5433), sem tocar no banco de dev nem no de teste;
+  - cada cenário zera o banco, sobe a API no seu modo (`normal`, `erp-falhando`, `erp-lento`, `erp-demorado`, `cache-curto`, em `lib/ambiente.mjs`), executa o roteiro e imprime as verificações, os logs do pedido e as métricas diferentes de zero;
+  - os logs da API (JSON e spans) ficam em `/tmp/casecellshop-cenarios/<cenário>.log`;
+  - cenários: `01-catalogo-cache` (MISS → HIT e invalidação), `02-checkout-faturamento`, `03-idempotencia`, `04-sem-oversell`, `05-recusas-e-erros` (409, 422, 400, 404), `06-evento-repetido`, `07-trace` (`traceparent` do cliente até o ERP), `08-erp-falhando-dlq` (retry, DLQ e reprocessamento), `09-erp-timeout`, `10-shutdown-gracioso` (Ctrl+C no meio do ERP), `11-queda-forcada` (`kill -9` no meio do ERP, sem nota duplicada) e `12-banco-fora` (STALE, 500 sem detalhes, worker vivo e recuperação);
+  - o `README.md` da pasta explica como executar, o ambiente isolado e o que cada cenário mostra.
 - **Fica para as próximas fases:**
   - **Revisão (Fase 5):** os logs que o próprio Fastify emite no `listen` ("Server listening at ...") não têm `event`.
   - **README (Fase 6):** dashboard e alertas com `outbox_events{status}` e `outbox_oldest_pending_age_seconds`; `TRACING_CONSOLE_EXPORTER`; e como seguir um pedido pelo `traceId` / `correlationId` (logs → trace → `/metrics`).
 
 ---
 
-## Fase 5 — Revisão crítica
+## Fase 5 — Revisão crítica ✅
 
 **Objetivo:** procurar falhas de concorrência, idempotência e tratamento de erro antes da entrega.
 
@@ -189,9 +189,30 @@ Cada fase registra o que foi **planejado** (objetivo e escopo) e o que **acontec
 - Avaliar cada apontamento e decidir o que aceitar
 
 **Melhorias a avaliar (registradas na Fase 4):**
-- **Backoff do worker após erro de ciclo:** com o banco fora, o worker grava um `worker.cycle_error` por segundo (cenário `http-requests-test/11-banco-fora.http`). Em produção, ele deveria espaçar as tentativas após erros (1 s, 2 s, 4 s... até um limite) e voltar ao intervalo normal quando o banco responder.
+- **Backoff do worker após erro de ciclo:** com o banco fora, o worker grava um `worker.cycle_error` por segundo (cenário `http-requests-test/cenarios/12-banco-fora.mjs`). Em produção, ele deveria espaçar as tentativas após erros (1 s, 2 s, 4 s... até um limite) e voltar ao intervalo normal quando o banco responder. **Decisão:** TODO (Fase 6, item 2).
 
 **Prompt:** `prompts/fase-5-revisao.md`
+
+**O que aconteceu:**
+- **Revisão:** a IA leu `DESIGN.md`, `PLANO.md`, as migrações e todo o `src/`, procurando condições de corrida, quebras de idempotência e falhas sem tratamento. Cada apontamento veio com o cenário que o provoca e opções de correção, e a decisão (corrigir ou TODO) foi tomada item a item.
+- **Apontamentos e decisões:**
+
+  | # | Gravidade | Apontamento | Decisão |
+  |---|---|---|---|
+  | 1 | Alta | Evento com erro que não vem do ERP (banco no `markInvoiced`/`COMMIT`, bug) faz ROLLBACK sem contar a tentativa e volta sempre primeiro: se o erro persistir, trava a outbox e nunca chega à DLQ | TODO |
+  | 2 | Alta | Sem backoff após erro de ciclo (um `worker.cycle_error` por segundo com o banco fora) | TODO |
+  | 3 | Média | Pool do Postgres sem timeouts: com o banco travado ou o pool esgotado, requests e worker esperam para sempre | TODO |
+  | 4 | Média | Log "Server listening at ..." do Fastify sem `event` | TODO |
+  | 5 | Média | Evento na DLQ por `ERP_TIMEOUT` pode já estar faturado no ERP (pedido continua `PAGO`) | TODO (README) |
+  | 6 | Média | Reprocessar a DLQ com `attempts = 3` manda o evento de volta à DLQ na primeira nova falha | TODO (runbook) |
+  | 7 | Baixa | `total_cents` acima do limite do `INTEGER` gera 500 em vez de 4xx | TODO |
+  | 8 | Baixa | `PLANO.md` citava os cenários manuais antigos (`.http`) | Corrigido |
+
+- **Conferido e correto (sem mudança):**
+  - **Concorrência:** baixa de estoque atômica, em ordem crescente de `productId`; checkout e worker não travam as mesmas linhas, então não há deadlock entre eles; `SKIP LOCKED` + `FOR UPDATE` no pedido + `WHERE status = 'PAGO'` no worker; o `generation` do cache impede que uma carga iniciada antes do `invalidate()` grave a lista antiga.
+  - **Idempotência:** com a mesma chave em paralelo, o segundo request espera no índice único; após o COMMIT do primeiro, a nova leitura (`READ COMMITTED`) acha o pedido; após um ROLLBACK, cria o próprio. Com o resultado do COMMIT incerto (500), repetir com a mesma chave devolve o pedido (replay) ou o cria. Queda entre a resposta do ERP e o COMMIT: o evento é tentado de novo com a mesma chave e recebe a mesma nota.
+  - **Falhas:** o `invoiceWithTimeout` não deixa rejeição sem tratamento na disputa entre resposta e timeout; a ordem do shutdown (`app.close` → `worker.stop` → `pool.end` → `tracing.shutdown`) espera o evento em andamento; as métricas do worker só são contadas depois do COMMIT.
+- **Código:** nenhuma mudança em `src/`, `db/` ou nos testes; os 7 TODOs foram para a Fase 6.
 
 ---
 
@@ -204,6 +225,15 @@ Cada fase registra o que foi **planejado** (objetivo e escopo) e o que **acontec
 - Dashboard, 2 alertas e 1 runbook
 - Nota sobre os ids (decidida na Fase 2): `productId` e `orderId` são inteiros (identity) por se tratar de um app de exemplo, não de um app real; em produção seriam UUIDs (não expõem o volume de pedidos nem permitem adivinhar ids)
 - Nas limitações (decidida na Fase 2): "Só checkouts aceitos ficam associados à Idempotency-Key; um checkout recusado (409/422) não grava nada e pode ser repetido com a mesma chave."
+
+**Melhorias (TODOs), a mencionar no README (decididas na Fase 5):**
+1. **Evento com erro persistente trava a outbox:** um erro que não vem do ERP (falha de banco no `markInvoiced`/`COMMIT`, pedido não encontrado, bug) faz ROLLBACK sem incrementar `attempts` nem mudar `next_attempt_at`, e o ciclo interrompe o lote. Como o evento é o mais antigo, volta primeiro no próximo ciclo: se o erro persistir, nunca chega à DLQ, o ERP é chamado a cada ciclo e nenhum outro pedido é faturado. Melhoria: gravar a falha numa nova transação (`attempts + 1`, `last_error = "WORKER_ERROR: ..."`, reagendar ou DLQ pela regra das 3 tentativas) e seguir o lote.
+2. **Backoff do worker após erro de ciclo:** com o banco fora, sai um `worker.cycle_error` por segundo. Melhoria: espaçar os ciclos após erros (1 s, 2 s, 4 s... até um limite) e voltar ao `WORKER_POLL_INTERVAL_MS` no primeiro ciclo bem-sucedido.
+3. **Timeouts do pool do Postgres:** sem `connectionTimeoutMillis` (padrão 0, espera infinita por conexão), `statement_timeout` e `idle_in_transaction_session_timeout`, um banco travado ou o pool esgotado deixam requests e worker esperando para sempre (e o shutdown estoura os 10 s). O `idle_in_transaction_session_timeout` precisa ser maior que o timeout do ERP, porque a transação do worker fica aberta durante a chamada.
+4. **Log do Fastify sem `event`:** o "Server listening at ..." emitido pelo próprio Fastify não tem `event`. Melhoria: um `mixin` do pino com um `event` padrão para logs sem `event` próprio.
+5. **DLQ por timeout pode já estar faturada (limitações e runbook):** se as 3 chamadas estouram o timeout depois de o ERP ter emitido a nota, o evento vai para a DLQ e o pedido continua `PAGO`. Reprocessar é seguro (a mesma chave devolve a mesma nota); a correção definitiva é a reconciliação com o ERP (fora do escopo).
+6. **Runbook da DLQ zera `outbox.attempts`:** o SQL que volta a linha para `PENDENTE` deve zerar `outbox.attempts` (senão a primeira nova falha a devolve à DLQ, tentativa 4 ≥ 3) e manter `orders.attempts` como histórico.
+7. **`total_cents` acima do `INTEGER`:** se a soma de quantidade × preço passa de 2.147.483.647, o INSERT falha e o checkout responde 500 em vez de 4xx (só com estoque suficiente, o que o seed não tem). Melhoria: validar o total antes de gravar (422) ou usar `BIGINT`.
 
 **Prompt:** `prompts/fase-6-readme.md`
 
