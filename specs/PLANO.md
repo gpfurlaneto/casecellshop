@@ -216,7 +216,7 @@ Cada fase registra o que foi **planejado** (objetivo e escopo) e o que **acontec
 
 ---
 
-## Fase 6 — README
+## Fase 6 — README ✅
 
 **Objetivo:** documentar como rodar, as decisões e a operação.
 
@@ -235,7 +235,19 @@ Cada fase registra o que foi **planejado** (objetivo e escopo) e o que **acontec
 6. **Runbook da DLQ zera `outbox.attempts`:** o SQL que volta a linha para `PENDENTE` deve zerar `outbox.attempts` (senão a primeira nova falha a devolve à DLQ, tentativa 4 ≥ 3) e manter `orders.attempts` como histórico.
 7. **`total_cents` acima do `INTEGER`:** se a soma de quantidade × preço passa de 2.147.483.647, o INSERT falha e o checkout responde 500 em vez de 4xx (só com estoque suficiente, o que o seed não tem). Melhoria: validar o total antes de gravar (422) ou usar `BIGINT`.
 
-**Prompt:** `prompts/fase-6-readme.md`
+**O que aconteceu:**
+- **Decisões tomadas antes de escrever** (perguntas e respostas na conversa, que não foi exportada):
+  - `README.md` na raiz do repositório, em português, com as seções: resumo, variáveis de ambiente, como rodar, checklist da Parte 1.B, contrato HTTP com exemplos `curl`, arquitetura (diagrama Mermaid), decisões e trade-offs, observabilidade, operação, testes e cenários, limitações, melhorias conhecidas e uso de IA.
+  - **Checklist da Parte 1.B:** só os 3 grupos do PDF (API, cache e contrato; observabilidade; concorrência, assíncrono e entrega). Cada item tem ✅ e, logo abaixo, como foi atendido e a simplificação, quando há.
+  - **Decisões:** uma linha por decisão, com link para o `DESIGN.md`, mais uma linha com as mudanças em relação a ele.
+  - **Operação** (seção 10 do `DESIGN.md`): dashboard e os 2 alertas em tabelas PromQL, os alertas com a coluna "Primeira ação", e o runbook da DLQ em 5 passos, com o SQL que zera `outbox.attempts` (TODO 6) e o aviso de que um timeout pode já estar faturado (TODO 5).
+  - **"Como seguir um pedido":** saída real, encurtada, do cenário `08-erp-falhando-dlq` (logs e spans de `/tmp/casecellshop-cenarios/08-erp-falhando-dlq.log`), sem subir a API no banco de dev.
+  - **Limitações:** além das previstas, o evento com erro que não vem do ERP (TODO 1) e o backoff, inclusive após erro de ciclo (TODO 2), já com a melhoria. Nos ids inteiros, a nota de que, sem autenticação, dá para consultar qualquer pedido trocando o número.
+  - **Melhorias conhecidas:** uma linha por TODO (problema → melhoria), só os que não estão em Limitações nem no runbook (TODOs 3, 4 e 7).
+  - **Variáveis de ambiente:** tabela resumida com link para o `.env.example`; a coluna "Demo" tem só o valor que provoca o cenário.
+  - **Testes:** uma linha por grupo, sem citar o número de testes; os cenários de `http-requests-test/` numa frase com link para o README deles.
+  - **Prompts:** uma seção no README, sem `PROMPTS.md`, listando os arquivos de `prompts/`. O `fase-5-revisao.md` não foi gerado (esquecido), e a conversa desta fase não foi exportada.
+- **Validado:** README formatado pelo Prettier; `typecheck` e `npm test` sem mudanças. O `npm run lint` acusa erros que já existiam nos scripts de `http-requests-test/`, que esta fase não alterou.
 
 ---
 

@@ -11,6 +11,8 @@ Observabilidade: logs pino (JSON), métricas prom-client em `GET /metrics` e tra
 - `specs/DESIGN.md`: decisões de arquitetura, contrato HTTP e fora do escopo.
 - `specs/PLANO.md`: fases, o que já foi feito e mudanças em relação ao DESIGN.md.
   Se o código divergir do DESIGN.md, o PLANO.md registra o motivo.
+- `README.md`: visão de uso, checklist da Parte 1.B, runbook da DLQ e limitações.
+- `III. Desafio - Senior (Backend).md`: enunciado do desafio e respostas da Parte 1.A.
 
 ## Subir o projeto (dentro de `casecellshop/`)
 ```bash
@@ -77,3 +79,7 @@ Antes de concluir: `npm run typecheck && npm run lint && npm test`.
   Nunca use o registry global do prom-client. Labels de rota usam o template (`/orders/:orderId/status`),
   nunca a URL com ids.
 - `TRACING_CONSOLE_EXPORTER=false` silencia os spans no console (o traceId continua nos logs).
+- O runbook da DLQ no `README.md` depende de `outbox.attempts` contar as tentativas até a DLQ
+  (o reprocessamento zera esse campo). Ao mudar retry, DLQ, métricas, variáveis de ambiente, rotas
+  ou códigos de erro, atualize também o `README.md` (contrato, tabela de variáveis, checklist,
+  runbook e "Limitações").
