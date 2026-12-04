@@ -27,19 +27,31 @@ export default {
     ctx.igual(m.get('outbox_events{status="DLQ"}'), 1, 'Métrica: 1 evento na DLQ');
     ctx.anexarMetricas(m, 'Métricas com o ERP fora (diferentes de zero)');
 
-    // Reprocessamento: o runbook manda esperar o ERP voltar e devolver a DLQ para a fila.
+    // Reprocessamento, como no runbook do README: com o ERP de volta, o evento volta para a fila
+    // com outbox.attempts zerado (3 chances novas); orders.attempts continua como histórico.
     await ctx.encerrarApi('SIGINT');
     ctx.passo('Para a API (Ctrl+C)');
     await ctx.subirApi('normal');
-    ctx.sql("UPDATE outbox SET status = 'PENDENTE', next_attempt_at = now() WHERE status = 'DLQ'");
-    ctx.passo('Reprocessa a DLQ (SQL: eventos DLQ → PENDENTE)');
+    ctx.sql(
+      `UPDATE outbox SET status = 'PENDENTE', attempts = 0, next_attempt_at = now()
+        WHERE status = 'DLQ' AND order_id IN (${orderId})`,
+    );
+    ctx.passo('Reprocessa a DLQ com o SQL do runbook (PENDENTE e outbox.attempts = 0)');
     const final = await ctx.esperarStatus(orderId, 'FATURADO', 10000);
 
     ctx.igual(
-      [final.status, final.attempts, final.invoiceId],
-      ['FATURADO', 4, `NF-${orderId}`],
-      `Depois do reprocessamento: FATURADO na 4ª tentativa, nota NF-${orderId}`,
+      [final.status, final.invoiceId],
+      ['FATURADO', `NF-${orderId}`],
+      `Depois do reprocessamento: FATURADO, nota NF-${orderId}`,
     );
+    ctx.igual(final.attempts, 4, 'Pedido: 4 tentativas no histórico (orders.attempts: 3 falhas + 1 sucesso)');
+    ctx.igual(
+      ctx.sql(`SELECT status, attempts FROM outbox WHERE order_id = ${orderId}`),
+      [['PROCESSADO', '1']],
+      'Outbox: PROCESSADO na 1ª tentativa depois de zerar (outbox.attempts recomeçou do zero)',
+    );
+    const depois = await ctx.metricas();
+    ctx.igual(depois.get('outbox_events{status="DLQ"}'), 0, 'Métrica: DLQ de volta a 0 (passo 5 do runbook)');
     ctx.anexarLogsDoPedido(orderId);
   },
 };

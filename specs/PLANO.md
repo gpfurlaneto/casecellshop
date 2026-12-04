@@ -251,9 +251,11 @@ Cada fase registra o que foi **planejado** (objetivo e escopo) e o que **acontec
 
 ---
 
-## Revisão crítica geral
+## Revisão crítica geral ✅
 
-Pontos que exigiram validação humana: (preencher ao final)
-- **Concorrência:**
-- **Idempotência:**
-- **Propagação de contexto (correlationId e traceparent):**
+Pontos que exigiram validação humana:
+
+- **Concorrência:** conferi que a baixa de estoque é um atomic update (`UPDATE ... WHERE available >= qty`), sem SELECT antes, e que os itens são atualizados em ordem de `productId`, para evitar deadlock entre pedidos com os mesmos produtos. No worker, conferi o `FOR UPDATE SKIP LOCKED` com um evento por transação. Aceitei, como limitação documentada, a transação aberta durante a chamada ao ERP. Para ter certeza de que os testes provam algo, as proteções foram quebradas de propósito, e os testes falharam.
+- **Idempotência:** decidi que o `INSERT ... ON CONFLICT DO NOTHING` da chave é o primeiro passo da transação, e que a chave de um checkout recusado não fica gravada (o cliente pode tentar de novo com a mesma chave). No worker, a proteção é dupla: o `UPDATE ... WHERE status = 'PAGO'` e a chave `orderId` enviada ao ERP, que devolve a mesma nota. Validei o caso mais difícil, a queda no meio da chamada ao ERP: com `kill -9`, a transação é desfeita e, ao subir de novo, o pedido é faturado uma vez só, com a mesma nota. No reprocessamento da DLQ, decidi zerar `outbox.attempts` e manter `orders.attempts` como histórico.
+- **Propagação de contexto (correlationId e traceparent):** conferi que o `traceparent` é lido dentro do span `checkout.create` e gravado na outbox na mesma transação, e que o worker cria o `worker.process` como filho dele. Com um `traceparent` fixo enviado pelo cliente, segui o pedido nos logs e nos spans até a chamada ao ERP. O `correlationId` também é gravado na outbox e repetido nos logs do worker, então um pedido pode ser filtrado do request até o faturamento.
+- **Validação de ponta a ponta:** os testes automatizados chamam o worker direto, sem o processo real rodando. Para ver o sistema funcionando de verdade, comecei com testes manuais (arquivos `.http` e comandos para ler logs e métricas), mas eram muitos passos e o resultado era difícil de conferir. Troquei por cenários automáticos em `http-requests-test/`, que sobem a API real com o worker, num Postgres próprio, e conferem respostas, banco, logs e métricas: catálogo e cache, idempotência, oversell, recusas, evento repetido, trace, DLQ e reprocessamento, timeout do ERP, shutdown gracioso, queda forçada e banco fora do ar. Essa validação mostrou pontos que os testes não mostravam: o `tsx watch` (`npm run dev`) mata o processo no Ctrl+C, então o shutdown gracioso só pode ser visto sem ele; as métricas da outbox vêm do banco e não zeram quando a API reinicia; e um produto do seed sem estoque fazia um cenário falhar. Para rodar: `cd http-requests-test && node cenarios.mjs todos` (~1 min; precisa do Docker).
